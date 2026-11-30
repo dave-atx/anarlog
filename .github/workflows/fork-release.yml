@@ -1,0 +1,737 @@
+# Fork-only automation: force-rebases the `fork` branch onto the latest
+# upstream desktop_v* tag and builds/publishes a release. Don't treat `fork` as a
+# stable integration branch. This file has no upstream counterpart, so it's a safe
+# place to record fork-maintenance notes without risking rebase conflicts.
+#
+# Job graph:
+#   prepare -> desktop (macOS arm64 app)  -\
+#           -> cli     (4 CLI binaries)   --> publish (release + Homebrew tap bump)
+#
+# Maintenance notes:
+# - The push step needs `secrets.FORK_PUSH_TOKEN` (fine-grained PAT, Contents RW +
+#   Workflows RW, no expiration) because GitHub blocks the default GITHUB_TOKEN
+#   from pushing any diff that touches .github/workflows/* ("refusing to allow a
+#   GitHub App to create or update workflow ... without `workflows` permission").
+#   This trips whenever upstream edits any of its own workflow files, which the
+#   rebase then carries onto `fork`.
+# - The tap bump needs `secrets.TAP_PUSH_TOKEN` (fine-grained PAT, Contents RW on
+#   dave-atx/homebrew-anarlog). A PAT scoped only to this repo cannot push there.
+# - A rebase conflict fails `prepare`; GitHub's workflow-failure email is the
+#   alert. The hourly poll retries (and re-fails) until it is resolved locally.
+# - The cron polls hourly at an off-peak minute; GitHub delays scheduled runs by
+#   hours at the top of the hour, and a daily poll can miss a release by a day.
+#   `prepare` resolves the latest upstream release via the API and checks for our
+#   release BEFORE any checkout, so a poll with nothing new is a few seconds on
+#   ubuntu-slim. Everything else in `prepare` is gated on that check.
+# - `prepare` runs on ubuntu-slim (1 vCPU container, hard 15 min job limit). A
+#   real rebase run takes ~1 min. Move it back to ubuntu-24.04 if that changes.
+# - Keep this file's own actions on Node 24 majors (checkout v7, upload-artifact
+#   v7, download-artifact v8).
+# - The desktop job mirrors the macOS leg of upstream's desktop_cd.yaml (GPUI:
+#   cargo build + packaging/bundle.py). Re-diff against it when upstream changes
+#   how it packages the app.
+# - Linux CLI binaries build on ubuntu-22.04 (glibc 2.35), NOT 24.04. Building on
+#   24.04 pins the binary's symbol floor to GLIBC_2.39 (GCC 13+ emits __isoc23_*),
+#   which refuses to run on Ubuntu 22.04 / Debian 12 / RHEL 9. Do not "modernize"
+#   these runner labels.
+# - The CLI matrix is skipped entirely when nothing in its dependency tree changed
+#   since the last CLI-bearing release. Each binary is ~24 MiB and upstream ships
+#   near-daily, so rebuilding unchanged bytes every night is pure waste. Force a
+#   rebuild with the `force_cli` dispatch input.
+name: fork-release
+on:
+  schedule:
+    - cron: "17 * * * *"
+  workflow_dispatch:
+    inputs:
+      force_cli:
+        description: "Build and publish CLI assets even if unchanged"
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: fork-release
+  cancel-in-progress: false
+
+env:
+  TAP_REPO: dave-atx/homebrew-anarlog
+  TAP_FORMULA: Formula/anarlog-cli.rb
+  # Mirrors the build-relevant half of cli_ci.yaml's trigger paths -- keep in
+  # sync when upstream edits that workflow. Order matters: the fingerprint
+  # step's `git ls-tree` output (and thus the hash) depends on it.
+  CLI_PATHS: >-
+    apps/cli crates/agent-access crates/cli-docs crates/cloudsync
+    crates/db-app crates/db-change crates/db-core crates/db-migrate
+    crates/tiptap Cargo.lock Cargo.toml rust-toolchain.toml
+
+jobs:
+  prepare:
+    runs-on: ubuntu-slim
+    permissions:
+      contents: write
+    defaults:
+      run:
+        shell: bash
+    outputs:
+      tag: ${{ steps.tag.outputs.tag }}
+      version: ${{ steps.tag.outputs.version }}
+      skip: ${{ steps.check-release.outputs.skip }}
+      sha: ${{ steps.rebase.outputs.sha }}
+      cli-changed: ${{ steps.cli-fingerprint.outputs.changed }}
+      cli-fingerprint: ${{ steps.cli-fingerprint.outputs.fingerprint }}
+      cli-notes-since: ${{ steps.cli-notes.outputs.cli-notes-since }}
+    steps:
+      # No checkout yet: ask upstream for its newest published desktop release
+      # and see whether we already released it. Most hourly polls end here.
+      # Use published releases, not tags: upstream has pushed desktop_v* tags
+      # it never released (desktop_v2.0.0 had no release; 2.0.2 shipped instead).
+      - name: Resolve latest upstream release
+        id: tag
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          # Capture first, trim second: `tail` would otherwise SIGPIPE under pipefail.
+          TAGS=$(gh api 'repos/fastrepl/anarlog/releases?per_page=100' \
+            --jq '.[] | select((.draft or .prerelease) | not) | .tag_name | select(startswith("desktop_v"))')
+          TAG=$(sort -V <<<"$TAGS" | tail -n1)
+          if [[ -z "$TAG" ]]; then
+            echo "::error::No published desktop_v* release found"
+            exit 1
+          fi
+          VERSION=${TAG#desktop_v}
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "Resolved $TAG -> $VERSION"
+
+      - name: Skip if release already exists
+        id: check-release
+        env:
+          VERSION: ${{ steps.tag.outputs.version }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="fork_v${VERSION}"
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+            echo "Release $TAG already exists -- skipping"
+          else
+            echo "skip=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - uses: actions/checkout@v7
+        if: steps.check-release.outputs.skip == 'false'
+        with:
+          fetch-depth: 0
+          fetch-tags: true
+          lfs: true
+          token: ${{ secrets.FORK_PUSH_TOKEN }}
+
+      - name: Set up upstream remote
+        if: steps.check-release.outputs.skip == 'false'
+        run: |
+          git remote add upstream https://github.com/fastrepl/anarlog.git 2>/dev/null || true
+          git fetch upstream --tags --force
+          git config user.name "fork-bot"
+          git config user.email "fork-bot@users.noreply.github.com"
+
+      - name: Rebase fork onto upstream tag
+        id: rebase
+        if: steps.check-release.outputs.skip == 'false'
+        env:
+          TAG: ${{ steps.tag.outputs.tag }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          # fork branch may not exist on first run; handle that
+          if git rev-parse --verify fork >/dev/null 2>&1; then
+            OLD_BASE=$(git merge-base fork upstream/main 2>/dev/null || git merge-base HEAD upstream/main)
+            echo "Rebasing fork onto $TAG (old base $OLD_BASE)"
+            if ! git rebase --onto "$TAG" "$OLD_BASE" fork; then
+              git rebase --abort || true
+              echo "::error::Rebase conflict onto $TAG -- resolve locally (see fork/README.md section 4)"
+              exit 1
+            fi
+            git checkout fork
+          else
+            git checkout -b fork "$TAG"
+          fi
+          git push --force-with-lease origin fork || git push --force origin fork
+          echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+
+      # Fingerprint the CLI's build inputs. The path list mirrors the build-relevant
+      # half of cli_ci.yaml's trigger paths -- keep the two in sync when upstream
+      # edits that workflow. git ls-tree emits the tree/blob object ids for these
+      # paths, so the hash changes if and only if their content changes.
+      - name: Fingerprint CLI build inputs
+        id: cli-fingerprint
+        if: steps.check-release.outputs.skip == 'false'
+        env:
+          HEAD_SHA: ${{ steps.rebase.outputs.sha }}
+          FORCE_CLI: ${{ inputs.force_cli }}
+        run: |
+          # $CLI_PATHS is deliberately unquoted here so it word-splits into
+          # separate git ls-tree arguments (same order as the workflow-level
+          # env above).
+          FINGERPRINT=$(git ls-tree "${HEAD_SHA}" $CLI_PATHS | sha256sum | cut -d' ' -f1)
+          echo "fingerprint=$FINGERPRINT" >> "$GITHUB_OUTPUT"
+
+          # The previously published fingerprint lives as a comment in the tap
+          # formula. Absent tap / absent line / first run all mean "build it".
+          PREVIOUS=$(curl -fsSL \
+            "https://raw.githubusercontent.com/${TAP_REPO}/main/${TAP_FORMULA}" 2>/dev/null \
+            | sed -n 's/^[[:space:]]*# cli-fingerprint: //p' | head -1 || true)
+
+          if [[ "${FORCE_CLI}" == "true" ]]; then
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+            echo "force_cli requested -- building CLI"
+          elif [[ -z "$PREVIOUS" ]]; then
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+            echo "No previous fingerprint in tap -- building CLI"
+          elif [[ "$PREVIOUS" == "$FINGERPRINT" ]]; then
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+            echo "CLI unchanged ($FINGERPRINT) -- skipping build"
+          else
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+            echo "CLI changed: $PREVIOUS -> $FINGERPRINT"
+          fi
+
+      # Human-readable "what changed in the CLI" notes for the release body.
+      # Best-effort throughout: a notes failure must never fail the release.
+      - name: Generate CLI release notes
+        id: cli-notes
+        if: steps.check-release.outputs.skip == 'false'
+        env:
+          CURRENT_TAG: ${{ steps.tag.outputs.tag }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -uo pipefail
+          : > cli-notes.md
+
+          # --- install the pinned git-cliff release into $RUNNER_TEMP (no sudo;
+          # not cargo install, not a third-party action -- this job holds
+          # FORK_PUSH_TOKEN) ---
+          GIT_CLIFF_VERSION="2.14.1"
+          GIT_CLIFF_ASSET="git-cliff-${GIT_CLIFF_VERSION}-x86_64-unknown-linux-gnu"
+          if curl -fsSL -o /tmp/git-cliff.tar.gz \
+              "https://github.com/orhun/git-cliff/releases/download/v${GIT_CLIFF_VERSION}/${GIT_CLIFF_ASSET}.tar.gz" \
+              && mkdir -p "$RUNNER_TEMP/bin" \
+              && tar -xzf /tmp/git-cliff.tar.gz --strip-components=1 -C "$RUNNER_TEMP/bin" "${GIT_CLIFF_ASSET%-x86_64-unknown-linux-gnu}/git-cliff"; then
+            export PATH="$RUNNER_TEMP/bin:$PATH"
+          else
+            echo "::warning::failed to install git-cliff -- shipping without CLI notes"
+            echo "cli-notes-since=" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          # --- resolve the previous released version ---
+          PREV_TAG=$(gh release list --repo "$GITHUB_REPOSITORY" --json tagName,createdAt \
+            --jq '[.[] | select(.tagName | startswith("fork_v"))] | sort_by(.createdAt) | reverse | .[0].tagName' 2>/dev/null || true)
+          PREV_DESKTOP_TAG=""
+          if [[ -n "$PREV_TAG" ]]; then
+            CANDIDATE="desktop_v${PREV_TAG#fork_v}"
+            if git rev-parse --verify --quiet "refs/tags/${CANDIDATE}" >/dev/null; then
+              PREV_DESKTOP_TAG="$CANDIDATE"
+            fi
+          fi
+          if [[ -z "$PREV_DESKTOP_TAG" ]]; then
+            # Fallback: second-newest desktop_v* tag (the newest is $CURRENT_TAG
+            # itself, not yet released).
+            PREV_DESKTOP_TAG=$(git for-each-ref --format='%(refname:strip=2)' --sort=-v:refname 'refs/tags/desktop_v*' | sed -n '2p')
+          fi
+
+          if [[ -z "$PREV_DESKTOP_TAG" ]]; then
+            echo "No previous release found -- shipping without CLI notes"
+            echo "cli-notes-since=" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          PREV_VERSION="${PREV_DESKTOP_TAG#desktop_v}"
+          echo "cli-notes-since=${PREV_VERSION}" >> "$GITHUB_OUTPUT"
+
+          # Build --include-path args from $CLI_PATHS: both the bare path (for
+          # plain files like Cargo.lock) and a /** glob (for directories) --
+          # set -f keeps the ** unexpanded by the shell so git-cliff sees it.
+          set -f
+          INCLUDE_ARGS=()
+          for p in $CLI_PATHS; do
+            INCLUDE_ARGS+=(--include-path "$p" --include-path "${p}/**")
+          done
+          set +f
+
+          if ! git-cliff --config fork/cliff.toml "${INCLUDE_ARGS[@]}" \
+              "${PREV_DESKTOP_TAG}..${CURRENT_TAG}" > cli-notes.md 2>/tmp/cli-notes.err; then
+            echo "::warning::git-cliff failed -- shipping without CLI notes"
+            cat /tmp/cli-notes.err || true
+            : > cli-notes.md
+          fi
+          echo "--- cli-notes.md (since ${PREV_DESKTOP_TAG}) ---"
+          cat cli-notes.md
+
+      - uses: actions/upload-artifact@v7
+        if: steps.check-release.outputs.skip == 'false'
+        with:
+          name: cli-notes
+          path: cli-notes.md
+          if-no-files-found: error
+
+  desktop:
+    needs: prepare
+    if: needs.prepare.outputs.skip == 'false'
+    runs-on: macos-26
+    permissions:
+      contents: read
+    defaults:
+      run:
+        shell: bash
+    env:
+      APP_VERSION: ${{ needs.prepare.outputs.version }}
+      TARGET: aarch64-apple-darwin
+      BUNDLE_DIR: apps/desktop-gpui/target/packaging.noindex/aarch64-apple-darwin/release/bundle
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.prepare.outputs.sha }}
+          fetch-depth: 0
+          lfs: true
+          persist-credentials: false
+
+      # Lets bundle.py drive Finder for the DMG layout.
+      - uses: ./.github/actions/macos_tcc
+
+      - uses: ./.github/actions/install_desktop_deps
+        with:
+          target: macos
+
+      - uses: ./.github/actions/rust_install
+        with:
+          platform: macos
+
+      # The GPUI workspace pins its own toolchain.
+      - working-directory: apps/desktop-gpui
+        run: |
+          rustup toolchain install
+          rustup target add "$TARGET"
+
+      - run: echo "SDKROOT=$(xcrun --sdk macosx --show-sdk-path)" >> "$GITHUB_ENV"
+
+      - name: Prepare binaries and sidecars
+        run: TARGET_TRIPLE="$TARGET" cargo xtask prepare-binaries
+
+      - uses: ./.github/actions/apple_cert
+        id: apple-cert
+        with:
+          apple-certificate: ${{ secrets.APPLE_CERTIFICATE }}
+          apple-certificate-password: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          keychain-password: ${{ secrets.KEYCHAIN_PASSWORD }}
+
+      - name: Codesign cloudsync dylib
+        env:
+          CERT_ID: ${{ steps.apple-cert.outputs.cert-id }}
+        run: |
+          CLOUDSYNC_DYLIB="crates/cloudsync/vendor/cloudsync/macos/aarch64/cloudsync.dylib"
+          codesign --force --sign "${CERT_ID}" --timestamp --options runtime "$CLOUDSYNC_DYLIB"
+          codesign --verify --strict --verbose=2 "$CLOUDSYNC_DYLIB"
+
+      # POSTHOG_API_KEY, SENTRY_DSN and the Supabase vars are deliberately unset: the GPUI app
+      # reads them with option_env!, so telemetry and cloud auth compile out.
+      - name: Build desktop (aarch64)
+        working-directory: apps/desktop-gpui
+        env:
+          ANARLOG_CHANNEL: stable
+          CARGO_PROFILE_RELEASE_DEBUG: line-tables-only
+          VITE_API_URL: ${{ vars.VITE_API_URL }}
+          VITE_APP_VERSION: ${{ needs.prepare.outputs.version }}
+        run: cargo build --locked --release --target "$TARGET"
+
+      - name: Bundle and sign
+        env:
+          CI: false
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_SIGNING_IDENTITY: ${{ steps.apple-cert.outputs.cert-id }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        run: |
+          python3 apps/desktop-gpui/packaging/bundle.py bundle \
+            --channel stable \
+            --target "$TARGET" \
+            --version "$APP_VERSION" \
+            --binary "apps/desktop-gpui/target/$TARGET/release/desktop-gpui" \
+            --bundles app,dmg \
+            --team-id "$APPLE_TEAM_ID"
+
+      - name: Locate artifacts
+        id: artifacts
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          dmgs=("$BUNDLE_DIR"/dmg/*.dmg)
+          tarballs=("$BUNDLE_DIR"/macos/*.app.tar.gz)
+          if [[ ${#dmgs[@]} -ne 1 || ${#tarballs[@]} -ne 1 || ! -f "${tarballs[0]}.sig" ]]; then
+            echo "::error::Expected one DMG, one .app.tar.gz and its .sig under $BUNDLE_DIR"
+            exit 1
+          fi
+          echo "dmg=${dmgs[0]}" >> "$GITHUB_OUTPUT"
+          echo "tarball=${tarballs[0]}" >> "$GITHUB_OUTPUT"
+          echo "sig=${tarballs[0]}.sig" >> "$GITHUB_OUTPUT"
+          echo "Found DMG=${dmgs[0]} TARBALL=${tarballs[0]}"
+
+      - uses: ./.github/actions/macos_notarize_dmg
+        with:
+          dmg-path: ${{ steps.artifacts.outputs.dmg }}
+          signing-identity: ${{ steps.apple-cert.outputs.cert-id }}
+          apple-id: ${{ secrets.APPLE_ID }}
+          apple-password: ${{ secrets.APPLE_PASSWORD }}
+          apple-team-id: ${{ secrets.APPLE_TEAM_ID }}
+
+      - name: Verify bundle
+        env:
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          TARBALL_PATH: ${{ steps.artifacts.outputs.tarball }}
+          SIG_PATH: ${{ steps.artifacts.outputs.sig }}
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          apps=("$BUNDLE_DIR"/macos/*.app)
+          xcrun stapler validate "${apps[0]}"
+          python3 apps/desktop-gpui/packaging/bundle.py verify \
+            --channel stable \
+            --target "$TARGET" \
+            --version "$APP_VERSION" \
+            --bundles app,dmg \
+            --team-id "$APPLE_TEAM_ID" \
+            "$BUNDLE_DIR"
+          python3 scripts/verify-packaged-cli.py "${apps[0]}" "$APP_VERSION"
+          # The updater checks against the pubkey compiled from the stable-macos overlay,
+          # so verify the signature against that overlay, not upstream's base config.
+          cargo run --locked -p updater-core --bin verify-updater-signature -- \
+            "$TARBALL_PATH" "$SIG_PATH" \
+            apps/desktop-gpui/packaging/config/desktop.conf.stable-macos.json
+
+      - name: Stage desktop artifacts
+        env:
+          DMG_PATH: ${{ steps.artifacts.outputs.dmg }}
+          TARBALL_PATH: ${{ steps.artifacts.outputs.tarball }}
+          SIG_PATH: ${{ steps.artifacts.outputs.sig }}
+        run: |
+          mkdir -p dist
+          cp "${DMG_PATH}" dist/
+          cp "${TARBALL_PATH}" dist/
+          cp "${SIG_PATH}" dist/
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: desktop
+          path: dist/
+          retention-days: 1
+          if-no-files-found: error
+
+  cli:
+    needs: prepare
+    if: needs.prepare.outputs.skip == 'false' && needs.prepare.outputs.cli-changed == 'true'
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          # glibc 2.35 floor -- see the note at the top of this file before bumping
+          - runner: ubuntu-22.04
+            targets: x86_64-unknown-linux-gnu
+            native: x86_64-unknown-linux-gnu
+          - runner: ubuntu-22.04-arm
+            targets: aarch64-unknown-linux-gnu
+            native: aarch64-unknown-linux-gnu
+          # rust_install platform=macos installs both Apple targets, so the arm64
+          # runner cross-builds the Intel binary too. No Intel runner needed.
+          - runner: macos-26
+            targets: aarch64-apple-darwin x86_64-apple-darwin
+            native: aarch64-apple-darwin
+    runs-on: ${{ matrix.runner }}
+    permissions:
+      contents: read
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.prepare.outputs.sha }}
+          submodules: recursive
+          fetch-depth: 0
+          persist-credentials: false
+
+      - uses: ./.github/actions/rust_install
+        with:
+          platform: ${{ startsWith(matrix.runner, 'macos') && 'macos' || '' }}
+
+      - name: Build
+        env:
+          TARGETS: ${{ matrix.targets }}
+        run: |
+          set -euo pipefail
+          for target in ${TARGETS}; do
+            echo "::group::build $target"
+            cargo build --locked --release -p anarlog-cli --target "$target"
+            echo "::endgroup::"
+          done
+
+      # Mirrors the smoke tests in cli_ci.yaml. Only the native binary can run on
+      # this runner; the cross-built one is verified structurally.
+      - name: Smoke test
+        env:
+          NATIVE: ${{ matrix.native }}
+        run: |
+          set -euo pipefail
+          BIN="target/${NATIVE}/release/anarlog"
+          "$BIN" --help
+          "$BIN" --version
+          "$BIN" meetings --help
+          "$BIN" mcp --help
+          if doctor_output="$("$BIN" --json --db-path "$RUNNER_TEMP/missing.db" doctor)"; then
+            echo "doctor unexpectedly reported a missing database as ready"
+            exit 1
+          fi
+          grep -q '"ready": false' <<<"$doctor_output"
+          if invalid_output="$("$BIN" --json meetings list --limit 0 2>&1)"; then
+            echo "invalid arguments unexpectedly succeeded"
+            exit 1
+          fi
+          grep -q '"code": "invalid_arguments"' <<<"$invalid_output"
+
+      - name: Verify glibc floor
+        if: startsWith(matrix.runner, 'ubuntu')
+        env:
+          NATIVE: ${{ matrix.native }}
+        run: |
+          set -euo pipefail
+          BIN="target/${NATIVE}/release/anarlog"
+          FLOOR=$(objdump -T "$BIN" | grep -o 'GLIBC_[0-9.]*' | sort -u -V | tail -1)
+          echo "glibc floor: $FLOOR"
+          # Guard the runner-label footgun: anything above 2.35 means someone
+          # bumped the runner and silently broke Debian 12 / RHEL 9 users.
+          if [[ "$(printf '%s\n' "GLIBC_2.35" "$FLOOR" | sort -V | tail -1)" != "GLIBC_2.35" ]]; then
+            echo "::error::glibc floor $FLOOR exceeds GLIBC_2.35 -- check the runner label"
+            exit 1
+          fi
+
+      - name: Package
+        env:
+          TARGETS: ${{ matrix.targets }}
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          for target in ${TARGETS}; do
+            tar -czf "dist/anarlog-cli-${target}.tar.gz" -C "target/${target}/release" anarlog
+          done
+          # macOS runners have no sha256sum; this step also runs on macos-26.
+          if command -v sha256sum >/dev/null 2>&1; then
+            (cd dist && sha256sum ./*.tar.gz)
+          else
+            (cd dist && shasum -a 256 ./*.tar.gz)
+          fi
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: cli-${{ matrix.native }}
+          path: dist/
+          retention-days: 1
+          if-no-files-found: error
+
+  publish:
+    needs: [prepare, desktop, cli]
+    if: |
+      always()
+      && needs.prepare.outputs.skip == 'false'
+      && needs.desktop.result == 'success'
+      && (needs.cli.result == 'success' || needs.cli.result == 'skipped')
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.prepare.outputs.sha }}
+          persist-credentials: false
+
+      - uses: actions/download-artifact@v8
+        with:
+          path: artifacts
+
+      - name: Collect assets
+        id: collect
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          find artifacts -type f \( -name '*.dmg' -o -name '*.app.tar.gz' -o -name '*.app.tar.gz.sig' -o -name 'anarlog-cli-*.tar.gz' \) \
+            -exec cp {} dist/ \;
+          ls -l dist/
+          TARBALL=$(find dist -name '*.app.tar.gz' -print -quit)
+          echo "tarball=$TARBALL" >> "$GITHUB_OUTPUT"
+          echo "sig=${TARBALL}.sig" >> "$GITHUB_OUTPUT"
+
+      - name: Generate latest.json
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+          REPO: ${{ github.repository }}
+          TARBALL_PATH: ${{ steps.collect.outputs.tarball }}
+          SIG_PATH: ${{ steps.collect.outputs.sig }}
+        run: |
+          TAG="fork_v${VERSION}"
+          URL="https://github.com/${REPO}/releases/download/${TAG}/$(basename "${TARBALL_PATH}")"
+          node fork/latest-json.mjs --version "$VERSION" --sig-file "${SIG_PATH}" --url "$URL" > dist/latest.json
+          cat dist/latest.json
+
+      - name: Compose release notes
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+          REPO: ${{ github.repository }}
+          CLI_NOTES_SINCE: ${{ needs.prepare.outputs.cli-notes-since }}
+          CLI_CHANGED: ${{ needs.prepare.outputs.cli-changed }}
+        run: |
+          set -euo pipefail
+
+          # Upstream's changelog file lags the tag by hours -- probe whether
+          # it exists yet (a curl failure here must never fail this step).
+          CHANGELOG_RAW_URL="https://raw.githubusercontent.com/fastrepl/anarlog/main/packages/changelog/content/desktop/${VERSION}.md"
+          if curl -fsSL -o /dev/null "$CHANGELOG_RAW_URL" 2>/dev/null; then
+            UPSTREAM_NOTES_URL="https://github.com/fastrepl/anarlog/blob/main/packages/changelog/content/desktop/${VERSION}.md"
+          else
+            UPSTREAM_NOTES_URL="https://github.com/fastrepl/anarlog/releases/tag/desktop_v${VERSION}"
+          fi
+
+          # CLI-changes subsection: real bullets when the CLI actually changed
+          # and git-cliff produced something, otherwise a one-line "unchanged".
+          CLI_NOTES_FILE="artifacts/cli-notes/cli-notes.md"
+          if [[ -s "$CLI_NOTES_FILE" && "$CLI_CHANGED" == "true" ]]; then
+            CLI_SECTION="### CLI changes since ${CLI_NOTES_SINCE}
+
+          $(sed '/./,$!d' "$CLI_NOTES_FILE")
+
+          Upstream changes since \`desktop_v${CLI_NOTES_SINCE}\` that affect the CLI build."
+          elif [[ "$CLI_CHANGED" == "true" ]]; then
+            # Rebuilt, but note generation produced nothing -- don't claim the
+            # binaries are unchanged when they aren't.
+            CLI_SECTION="The CLI was rebuilt for this release. See the upstream release notes above for what changed."
+          else
+            CLI_SECTION="The CLI is unchanged in this release; \`brew install\` still serves the previous version's binaries."
+          fi
+
+          cat > notes.md <<EOF
+          Fork build of upstream \`desktop_v${VERSION}\`, with local Pro-gated features unlocked.
+
+          Upstream release notes: ${UPSTREAM_NOTES_URL}
+
+          ## Install the app (Apple Silicon only)
+
+          1. Delete \`/Applications/Anarlog.app\` if you have the official build. This fork keeps the same bundle identifier, so the two cannot coexist.
+          2. Download **\`Anarlog_${VERSION}_aarch64.dmg\`** below and drag it to Applications.
+          3. First launch re-prompts for microphone and system-audio access. That is expected -- the signing Team ID differs from upstream's, so macOS treats it as a new app. Your existing notes database is preserved.
+
+          The app is signed and notarized, and auto-updates from this fork from here on. The other assets (\`.app.tar.gz\`, \`.sig\`, \`latest.json\`) are updater machinery, not downloads.
+
+          ## Install the CLI
+
+          \`\`\`sh
+          brew install dave-atx/anarlog/anarlog-cli
+          \`\`\`
+
+          Linux (arm64 and x86_64) and macOS. Unmodified upstream code, built for platforms upstream doesn't publish binaries for. The macOS app already bundles its own copy.
+
+          ${CLI_SECTION}
+
+          ---
+
+          Upstream project: https://github.com/fastrepl/anarlog . See [FORK.md](https://github.com/${REPO}/blob/fork/FORK.md) for what this fork changes.
+          EOF
+          cat notes.md
+
+      - name: Create GitHub Release
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="fork_v${VERSION}"
+          gh release create "$TAG" \
+            --repo "$GITHUB_REPOSITORY" \
+            --title "fork_v${VERSION}" \
+            --notes-file notes.md \
+            dist/*
+
+      - name: Bump Homebrew tap
+        if: needs.cli.result == 'success'
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+          REPO: ${{ github.repository }}
+          FINGERPRINT: ${{ needs.prepare.outputs.cli-fingerprint }}
+          GH_TOKEN: ${{ secrets.TAP_PUSH_TOKEN }}
+        run: |
+          set -euo pipefail
+          TAG="fork_v${VERSION}"
+          BASE="https://github.com/${REPO}/releases/download/${TAG}"
+
+          declare -A SHA
+          for target in aarch64-unknown-linux-gnu x86_64-unknown-linux-gnu aarch64-apple-darwin x86_64-apple-darwin; do
+            SHA[$target]=$(sha256sum "dist/anarlog-cli-${target}.tar.gz" | cut -d' ' -f1)
+          done
+
+          git clone "https://x-access-token:${GH_TOKEN}@github.com/${TAP_REPO}.git" tap
+          mkdir -p "tap/$(dirname "$TAP_FORMULA")"
+          cat > "tap/${TAP_FORMULA}" <<EOF
+          # Generated by fork-release.yml. Do not edit by hand.
+          # cli-fingerprint: ${FINGERPRINT}
+          class AnarlogCli < Formula
+            desc "CLI and MCP server for Anarlog meeting notes"
+            homepage "https://github.com/${REPO}"
+            version "${VERSION}"
+            license "MIT"
+
+            on_macos do
+              on_arm do
+                url "${BASE}/anarlog-cli-aarch64-apple-darwin.tar.gz"
+                sha256 "${SHA[aarch64-apple-darwin]}"
+              end
+              on_intel do
+                url "${BASE}/anarlog-cli-x86_64-apple-darwin.tar.gz"
+                sha256 "${SHA[x86_64-apple-darwin]}"
+              end
+            end
+
+            on_linux do
+              on_arm do
+                url "${BASE}/anarlog-cli-aarch64-unknown-linux-gnu.tar.gz"
+                sha256 "${SHA[aarch64-unknown-linux-gnu]}"
+              end
+              on_intel do
+                url "${BASE}/anarlog-cli-x86_64-unknown-linux-gnu.tar.gz"
+                sha256 "${SHA[x86_64-unknown-linux-gnu]}"
+              end
+            end
+
+            def install
+              bin.install "anarlog"
+            end
+
+            test do
+              assert_match "anarlog", shell_output("#{bin}/anarlog --version")
+            end
+          end
+          EOF
+
+          cd tap
+          git config user.name "fork-bot"
+          git config user.email "fork-bot@users.noreply.github.com"
+          # Stage first: on the tap's very first run the formula is untracked,
+          # and `git diff` reports no change for untracked files.
+          git add "$TAP_FORMULA"
+          if git diff --cached --quiet -- "$TAP_FORMULA"; then
+            echo "Formula unchanged -- nothing to push"
+            exit 0
+          fi
+          git commit -m "anarlog-cli ${VERSION}"
+          git push origin HEAD:main
