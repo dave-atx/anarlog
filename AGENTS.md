@@ -1,3 +1,6 @@
+> [!IMPORTANT]
+> **Fork note:** this checkout is dave-atx's fork of `fastrepl/anarlog`. Read `fork/README.md` before committing to `fork` or doing any rebase, release, or build work: CI force-pushes `fork`, and the commit stack has a fixed shape.
+
 # Overview
 
 Anarlog is a pnpm and Rust workspace. Read the nearest `AGENTS.md` before changing a component.
