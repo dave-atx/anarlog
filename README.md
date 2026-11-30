@@ -1,3 +1,12 @@
+> [!IMPORTANT]
+> **This is `dave-atx/anarlog`, a personal fork — not the upstream project.** It unlocks local, on-device Pro features without a subscription and carries a few pending upstream bug fixes; see [FORK.md](FORK.md).
+>
+> - Download the latest build (DMG, macOS arm64 only): [github.com/dave-atx/anarlog/releases/latest](https://github.com/dave-atx/anarlog/releases/latest)
+> - CLI: `brew install dave-atx/anarlog/anarlog-cli`
+> - Fork details for maintainers/agents: [fork/README.md](fork/README.md)
+>
+> Looking for the official app instead? Go to upstream: **[fastrepl/anarlog](https://github.com/fastrepl/anarlog)**.
+
 <div align="center">
 
 <img width="110" src="apps/desktop-gpui/packaging/icons/stable/128x128@2x.png" alt="anarlog icon" />
