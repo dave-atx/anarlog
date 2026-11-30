@@ -1,7 +1,8 @@
 {
   "updater": {
+    "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDQxNEE2OEQ3MDg2N0Y1RDYKUldUVzlXY0kxMmhLUWJjUzFweDNOaFF0WHJNcVZONWU3bndka204U0xibGlxR0w4NytyNGJpQjcK",
     "endpoints": [
-      "https://desktop.anarlog.so/update/{{target}}-{{arch}}/{{current_version}}?channel=stable"
+      "https://github.com/dave-atx/anarlog/releases/latest/download/latest.json"
     ]
   }
 }
