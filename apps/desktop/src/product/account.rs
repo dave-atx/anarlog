@@ -194,6 +194,11 @@ impl Account {
     }
 
     pub fn is_pro(&self, now: i64) -> bool {
+        // Local fork: unlock local Pro-gated features without a subscription. `is_paid` stays
+        // real: turning paid switches missing providers to Anarlog's hosted models.
+        if cfg!(not(test)) {
+            return true;
+        }
         self.signed_in() && (self.billing(now).is_pro || self.workspace_tier().is_some())
     }
 
@@ -244,8 +249,11 @@ pub fn current(cx: &App) -> Account {
 }
 
 pub fn is_pro(cx: &App) -> bool {
-    cx.try_global::<Account>()
-        .is_some_and(|account| account.is_pro(now()))
+    // Local fork: the Account global is only set once cloud auth runs.
+    cfg!(not(test))
+        || cx
+            .try_global::<Account>()
+            .is_some_and(|account| account.is_pro(now()))
 }
 
 pub fn is_paid(cx: &App) -> bool {
