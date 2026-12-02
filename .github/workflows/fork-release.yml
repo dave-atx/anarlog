@@ -313,6 +313,14 @@ jobs:
           rustup toolchain install
           rustup target add "$TARGET"
 
+      # rust_install's cache only covers the root workspace's target/. Without this the GPUI
+      # build (its own workspace and target dir) compiles every dependency cold each release.
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          workspaces: apps/desktop-gpui -> target
+          prefix-key: v0-gpui
+          cache-targets: "true"
+
       - run: echo "SDKROOT=$(xcrun --sdk macosx --show-sdk-path)" >> "$GITHUB_ENV"
 
       - name: Prepare binaries and sidecars
