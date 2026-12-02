@@ -48,6 +48,10 @@ on:
         description: "Build and publish CLI assets even if unchanged"
         type: boolean
         default: false
+      dry_run:
+        description: "Rebuild the desktop app of the latest fork release without publishing, and compare it to the published build"
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -79,7 +83,8 @@ jobs:
       tag: ${{ steps.tag.outputs.tag }}
       version: ${{ steps.tag.outputs.version }}
       skip: ${{ steps.check-release.outputs.skip }}
-      sha: ${{ steps.rebase.outputs.sha }}
+      dry-run: ${{ steps.dry-run.outputs.dry-run }}
+      sha: ${{ steps.rebase.outputs.sha || steps.dry-run.outputs.sha }}
       cli-changed: ${{ steps.cli-fingerprint.outputs.changed }}
       cli-fingerprint: ${{ steps.cli-fingerprint.outputs.fingerprint }}
       cli-notes-since: ${{ steps.cli-notes.outputs.cli-notes-since }}
@@ -119,6 +124,26 @@ jobs:
           else
             echo "skip=false" >> "$GITHUB_OUTPUT"
           fi
+
+      # A dry run rebuilds the commit the existing release was built from, so the result
+      # can be compared to the published build (build.rs embeds the commit SHA). skip stays
+      # true, which keeps the rebase, cli and publish jobs from running.
+      - name: Resolve dry-run commit
+        id: dry-run
+        if: inputs.dry_run
+        env:
+          VERSION: ${{ steps.tag.outputs.version }}
+          SKIP: ${{ steps.check-release.outputs.skip }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          if [[ "$SKIP" != "true" ]]; then
+            echo "::error::fork_v${VERSION} isn't published yet; run without dry_run to release it"
+            exit 1
+          fi
+          SHA=$(gh api "repos/$GITHUB_REPOSITORY/commits/fork_v${VERSION}" --jq .sha)
+          echo "sha=$SHA" >> "$GITHUB_OUTPUT"
+          echo "dry-run=true" >> "$GITHUB_OUTPUT"
+          echo "Dry run: rebuilding fork_v${VERSION} at $SHA"
 
       - uses: actions/checkout@v7
         if: steps.check-release.outputs.skip == 'false'
@@ -277,7 +302,7 @@ jobs:
 
   desktop:
     needs: prepare
-    if: needs.prepare.outputs.skip == 'false'
+    if: needs.prepare.outputs.skip == 'false' || needs.prepare.outputs.dry-run == 'true'
     runs-on: macos-26
     permissions:
       contents: read
@@ -419,6 +444,38 @@ jobs:
           cargo run --locked -p updater-core --bin verify-updater-signature -- \
             "$TARBALL_PATH" "$SIG_PATH" \
             apps/desktop-gpui/packaging/config/desktop.conf.stable-macos.json
+
+      # Signatures carry timestamps, so strip them from every Mach-O file before comparing.
+      # continue-on-error keeps a mismatch from failing the job, which would also stop
+      # rust-cache from saving.
+      - name: Compare with published build
+        if: needs.prepare.outputs.dry-run == 'true'
+        continue-on-error: true
+        env:
+          TARBALL_PATH: ${{ steps.artifacts.outputs.tarball }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          work="$RUNNER_TEMP/compare"
+          mkdir -p "$work/published" "$work/rebuilt"
+          gh release download "fork_v${APP_VERSION}" --repo "$GITHUB_REPOSITORY" \
+            --pattern Anarlog.app.tar.gz --dir "$work"
+          tar -xzf "$work/Anarlog.app.tar.gz" -C "$work/published"
+          tar -xzf "$TARBALL_PATH" -C "$work/rebuilt"
+          for side in published rebuilt; do
+            find "$work/$side" -type f -print0 | while IFS= read -r -d '' f; do
+              if file -b "$f" | grep -q '^Mach-O' && codesign -d "$f" 2>/dev/null; then
+                codesign --remove-signature "$f"
+              fi
+            done
+          done
+          shasum -a 256 "$work"/*/Anarlog.app/Contents/MacOS/*
+          if diff -r -x _CodeSignature -x CodeResources "$work/published" "$work/rebuilt"; then
+            echo "Rebuilt app matches the published fork_v${APP_VERSION} (signatures excluded)" | tee -a "$GITHUB_STEP_SUMMARY"
+          else
+            echo "::error::Rebuilt app differs from the published fork_v${APP_VERSION}"
+            exit 1
+          fi
 
       - name: Stage desktop artifacts
         env:
