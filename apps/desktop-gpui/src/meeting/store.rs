@@ -62,18 +62,22 @@ impl TranscriptStore {
                 let id = string(&row, "id")?;
                 transcripts.push(load(&services, id.into()).await?);
             }
+            // Label speakers the way the CLI export does: the capture-time speaker
+            // context decides when the mic is the local user, and the transcript
+            // owner is that user.
+            let (speaker_context, self_human_id) = speaker_context(&services, &session).await?;
             let humans = services.executor.execute(
-                "SELECT DISTINCT h.id AS human_id, h.name FROM humans h WHERE h.deleted_at IS NULL AND (EXISTS (SELECT 1 FROM session_participants p WHERE p.session_id = ? AND p.human_id = h.id AND p.deleted_at IS NULL) OR EXISTS (SELECT 1 FROM transcripts t, json_each(t.speaker_hints_json) j WHERE t.session_id = ? AND t.deleted_at IS NULL AND json_valid(j.value) AND json_valid(json_extract(j.value, '$.value')) AND json_extract(json_extract(j.value, '$.value'), '$.human_id') = h.id))".into(),
-                vec![json!(session), json!(session)],
+                "SELECT DISTINCT h.id AS human_id, h.name FROM humans h WHERE h.deleted_at IS NULL AND (h.id = ? OR EXISTS (SELECT 1 FROM session_participants p WHERE p.session_id = ? AND p.human_id = h.id AND p.deleted_at IS NULL) OR EXISTS (SELECT 1 FROM transcripts t, json_each(t.speaker_hints_json) j WHERE t.session_id = ? AND t.deleted_at IS NULL AND json_valid(j.value) AND json_valid(json_extract(j.value, '$.value')) AND json_extract(json_extract(j.value, '$.value'), '$.human_id') = h.id))".into(),
+                vec![json!(self_human_id.clone().unwrap_or_default()), json!(session), json!(session)],
             ).await.map_err(failure)?;
             let humans = humans.into_iter().map(|row| serde_json::from_value::<RenderTranscriptHuman>(row).map_err(failure)).collect::<Result<Vec<_>>>()?;
             let inputs = transcripts.iter().map(Transcript::render_input).collect::<Result<Vec<_>>>()?;
             let segments = anlg_transcript::render_transcript_segments(RenderTranscriptRequest {
-                speaker_context: None,
+                speaker_context,
                 preview: None,
                 transcripts: inputs,
                 participant_human_ids: Vec::new(),
-                self_human_id: None,
+                self_human_id,
                 humans,
             }).into_iter().map(Arc::new).collect();
             Ok(SessionTranscript { segments, transcripts })
@@ -816,6 +820,38 @@ pub(super) async fn journal(
         statement("UPDATE transcript_live_state SET next_sequence = next_sequence + 1, updated_at = strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE transcript_id = ?", vec![json!(id)], Some(1)),
     ]).await.map_err(failure)?;
     Ok(())
+}
+
+/// The session's stored capture speaker context (`sessions.metadata_json`) and the
+/// local user's human id (the transcripts' owner), as `anlg_agent_access` reads them
+/// for the CLI export.
+async fn speaker_context(
+    services: &Services,
+    session: &SessionId,
+) -> Result<(Option<anlg_transcript::SpeakerContext>, Option<String>)> {
+    let rows = services.executor.execute(
+        "SELECT s.metadata_json, (SELECT t.owner_user_id FROM transcripts t WHERE t.session_id = s.id AND t.deleted_at IS NULL AND t.owner_user_id <> '' ORDER BY t.started_at_ms, t.id LIMIT 1) AS self_human_id FROM sessions s WHERE s.id = ?".into(),
+        vec![json!(session)],
+    ).await.map_err(failure)?;
+    let Some(row) = rows.first() else {
+        return Ok((None, None));
+    };
+    let context = row["metadata_json"]
+        .as_str()
+        .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
+        .and_then(|metadata| {
+            metadata
+                .get("speaker_context")
+                .filter(|c| c.is_object())
+                .cloned()
+        })
+        .map(|value| anlg_transcript::SpeakerContext::from_stored_value(&value))
+        .filter(|context| !context.is_empty());
+    let self_human_id = row["self_human_id"]
+        .as_str()
+        .filter(|id| !id.is_empty())
+        .map(str::to_owned);
+    Ok((context, self_human_id))
 }
 
 pub(super) async fn load(services: &Services, id: Arc<str>) -> Result<Transcript> {
