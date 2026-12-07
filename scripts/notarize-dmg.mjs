@@ -81,7 +81,7 @@ export async function notarizeDmg({
       );
     if (!transient || attempt === 4) {
       throw new Error(
-        `Notarization wait failed for ${id} (attempt ${attempt}/4); no artifact may be published without Accepted status`,
+        `Notarization wait failed for ${id} (attempt ${attempt}/4); no artifact may be published without Accepted status\nnotarytool output:\n${output.trim() || `(none; exit status ${result.status}, signal ${result.signal ?? "none"})`}`,
       );
     }
     log(
