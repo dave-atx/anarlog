@@ -91,6 +91,14 @@ test("fails closed without retry for rejected, pending, or non-transient wait fa
   }
 });
 
+test("reports notarytool output when a wait fails", async () => {
+  const f = fixture([
+    reply("Uploaded"),
+    { status: 1, stdout: "", stderr: "HTTP 401 Unauthorized" },
+  ]);
+  await assert.rejects(notarizeDmg(f.options), /HTTP 401 Unauthorized/);
+});
+
 test("never resubmits an ambiguous or malformed upload response", async () => {
   for (const result of [
     offline,
